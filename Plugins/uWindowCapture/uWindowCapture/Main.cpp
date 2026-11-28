@@ -438,6 +438,12 @@ extern "C"
         return CaptureMode::None;
     }
 
+    UNITY_INTERFACE_EXPORT HMONITOR UNITY_INTERFACE_API UwcGetWindowMonitorHandle(int id)
+    {
+        if (auto window = GetWindow(id)) return window->GetMonitorHandle();
+        return nullptr;
+    }
+
     UNITY_INTERFACE_EXPORT bool UNITY_INTERFACE_API UwcGetWindowCaptureStatistics(int id, WindowCaptureStatistics* result)
     {
         if (!result) return false;

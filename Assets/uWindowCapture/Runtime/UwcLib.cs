@@ -130,6 +130,8 @@ public static class Lib
     public static extern bool CheckWindowExistence(int id);
     [DllImport(name, EntryPoint = "UwcGetWindowHandle")]
     public static extern IntPtr GetWindowHandle(int id);
+    [DllImport(name, EntryPoint = "UwcGetWindowMonitorHandle")]
+    public static extern IntPtr GetWindowMonitorHandle(int id);
     [DllImport(name, EntryPoint = "UwcGetWindowParentId")]
     public static extern int GetWindowParentId(int id);
     [DllImport(name, EntryPoint = "UwcGetWindowOwnerHandle")]
