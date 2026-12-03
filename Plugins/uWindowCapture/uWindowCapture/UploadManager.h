@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <vector>
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -26,8 +27,9 @@ public:
 
     bool IsReady() const { return isReady_; }
     DevicePtr GetDevice();
-    TexturePtr CreateCompatibleSharedTexture(const TexturePtr& texture);
+    TexturePtr CreateCompatibleSharedTexture(const TexturePtr& texture, bool keyed = false);
     void RequestUploadWindow(int id);
+    void DeferUploadWindow(int id); // Upload thread only.
     void RequestUploadIcon(int id);
     void RequestUploadCursor();
     void StartUploadThread();
@@ -41,5 +43,6 @@ private:
     std::thread initThread_;
     ThreadLoop threadLoop_ = { L"uWindowCapture - Upload Thread" };
     WindowQueue windowUploadQueue_;
+    std::vector<int> deferred_;
     WindowQueue iconUploadQueue_;
 };

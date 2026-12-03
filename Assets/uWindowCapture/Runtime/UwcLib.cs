@@ -151,6 +151,9 @@ public static class Lib
     [DllImport(name, EntryPoint = "UwcGetWindowCaptureStatistics")]
     [return: MarshalAs(UnmanagedType.I1)]
     public static extern bool GetWindowCaptureStatistics(int id, out WindowCaptureStatistics statistics);
+    [DllImport(name, EntryPoint = "UwcGetWindowHandoffDeferrals")]
+    [return: MarshalAs(UnmanagedType.I1)]
+    public static extern bool GetWindowHandoffDeferrals(int id, out ulong render, out ulong upload);
     [DllImport(name, EntryPoint = "UwcGetWindowWgcStatus")]
     [return: MarshalAs(UnmanagedType.I1)]
     public static extern bool GetWindowWgcStatus(int id, out WgcCaptureStatus status);

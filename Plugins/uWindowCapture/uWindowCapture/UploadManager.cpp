@@ -99,7 +99,7 @@ DevicePtr UploadManager::GetDevice()
 }
 
 
-TexturePtr UploadManager::CreateCompatibleSharedTexture(const TexturePtr& texture)
+TexturePtr UploadManager::CreateCompatibleSharedTexture(const TexturePtr& texture, bool keyed)
 {
     if (!device_)
     {
@@ -113,7 +113,7 @@ TexturePtr UploadManager::CreateCompatibleSharedTexture(const TexturePtr& textur
     texture->GetDesc(&srcDesc);
 
     D3D11_TEXTURE2D_DESC desc = srcDesc;
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    desc.MiscFlags = keyed ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : D3D11_RESOURCE_MISC_SHARED;
     desc.MipLevels = desc.ArraySize = 1;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -162,6 +162,14 @@ void UploadManager::StartUploadThread()
         {
             cursor->Upload();
         }
+        if (!deferred_.empty())
+        {
+            // A GPU-busy mailbox hasn't drained its source frame. Retry even if that
+            // source never changes again. No spinning or waiting on Unity's thread.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            for (const int id : deferred_) windowUploadQueue_.Enqueue(id);
+            deferred_.clear();
+        }
         if (!windowUploadQueue_.Empty() || !iconUploadQueue_.Empty()) threadLoop_.Wake();
     }, ThreadLoop::microseconds::zero(), ThreadLoop::WaitMode::OnRequest);
 }
@@ -184,6 +192,11 @@ void UploadManager::RequestUploadIcon(int id)
 {
     iconUploadQueue_.Enqueue(id);
     threadLoop_.Wake();
+}
+
+void UploadManager::DeferUploadWindow(int id)
+{
+    deferred_.push_back(id);
 }
 
 void UploadManager::RequestUploadCursor()

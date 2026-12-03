@@ -452,9 +452,15 @@ void Window::Upload()
 {
     // Run this scope in the thread loop managed by UploadManager.
     if (!hasNewWindowTextureCaptured_) return;
-    if (windowTexture_->Upload())
+    bool retry = false;
+    if (windowTexture_->Upload(&retry))
     {
         hasNewWindowTextureUploaded_ = true;
+    }
+    else if (retry)
+    {
+        ++uploadDeferrals_;
+        if (auto& uploader = WindowManager::GetUploadManager()) { uploader->DeferUploadWindow(id_); return; }
     }
     else if (windowTexture_->IsWaitingForCaptureFrame()) return;
 
@@ -526,11 +532,15 @@ void Window::Render()
 
     if (hasNewWindowTextureUploaded_.exchange(false))
     {
-        windowTexture_->Render();
+        bool retry = false;
+        windowTexture_->Render(&retry);
+        if (retry) { ++renderDeferrals_; hasNewWindowTextureUploaded_ = true; }
     }
 
     if (hasNewIconTextureUploaded_.exchange(false))
     {
-        iconTexture_->RenderOnce();
+        bool retry = false;
+        iconTexture_->RenderOnce(&retry);
+        if (retry) hasNewIconTextureUploaded_ = true;
     }
 }

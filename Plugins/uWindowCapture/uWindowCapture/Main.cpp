@@ -444,6 +444,17 @@ extern "C"
         return nullptr;
     }
 
+    UNITY_INTERFACE_EXPORT bool UNITY_INTERFACE_API UwcGetWindowHandoffDeferrals(int id, uint64_t* render, uint64_t* upload)
+    {
+        if (!render || !upload) return false;
+        if (auto window = GetWindow(id))
+        {
+            *render = window->GetRenderDeferrals(); *upload = window->GetUploadDeferrals();
+            return true;
+        }
+        return false;
+    }
+
     UNITY_INTERFACE_EXPORT bool UNITY_INTERFACE_API UwcGetWindowCaptureStatistics(int id, WindowCaptureStatistics* result)
     {
         if (!result) return false;

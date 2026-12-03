@@ -36,8 +36,8 @@ public:
     bool CaptureOnce();
     bool Upload();
     bool UploadOnce();
-    bool Render();
-    bool RenderOnce();
+    bool Render(bool* retry = nullptr);
+    bool RenderOnce(bool* retry = nullptr);
 
 private:
     void InitIconHandleForWin32App();

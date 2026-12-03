@@ -6,6 +6,13 @@
 #include <mutex>
 #include <atomic>
 #include <cstdint>
+#include <array>
+#include <algorithm>
+#include <memory>
+#ifdef UWC_NATIVE_TESTS
+#include <functional>
+#endif
+#include <dxgi.h>
 
 #include "Buffer.h"
 #include "UnityTextureReference.h"
@@ -38,6 +45,7 @@ class WindowTexture
 #ifdef UWC_NATIVE_TESTS
 friend struct CursorRegressionTests;
 friend struct CaptureThroughputTests;
+    std::function<void()> afterWriteClaimForTest_;
 #endif
 public:
     explicit WindowTexture(Window* window);
@@ -59,10 +67,10 @@ public:
     UINT GetOffsetY() const;
 
     bool Capture();
-    bool Upload();
+    bool Upload(bool* retry = nullptr);
     void KeepCaptureAlive();
     bool IsWaitingForCaptureFrame() const;
-    bool Render();
+    bool Render(bool* retry = nullptr);
     WindowCaptureStatistics GetStatistics();
     WgcCaptureStatus GetWgcStatus() const;
 
@@ -82,9 +90,32 @@ private:
     void DeleteBitmap();
     void DrawCursorByWin32API(HWND hWnd, HDC hDcMem, CaptureMode mode);
     bool CaptureByWindowsGraphicsCapture();
-    bool RecreateSharedTextureIfNeeded();
-    bool UploadByWin32API();
-    bool UploadByWindowsGraphicsCapture();
+    struct Slot
+    {
+        // The CPU gate protects metadata. The keyed pair orders GPU use across
+        // the upload and Unity devices. Neither is waited on by the consumer.
+        std::mutex gate;
+        std::atomic<uint64_t> version{0};
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> writer, reader;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> writeKey, readKey;
+        CaptureMode backend = CaptureMode::None;
+        int64_t sourceTime = 0;
+        bool broken = false;
+        bool Prepare(ID3D11Texture2D* target);
+    };
+    struct Mailbox
+    {
+        std::array<Slot, 3> slots;
+        auto Ordered()
+        {
+            std::array<std::pair<Slot*, uint64_t>, 3> order;
+            for (size_t i = 0; i < slots.size(); ++i) order[i] = { &slots[i], slots[i].version.load() };
+            std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            return order;
+        }
+    };
+    bool UploadByWin32API(Slot& slot, CaptureMode mode);
+    bool UploadByWindowsGraphicsCapture(Slot& slot);
 
     const Window* const window_;
     std::atomic<CaptureMode> captureMode_ = CaptureMode::Auto;
@@ -92,18 +123,15 @@ private:
     std::weak_ptr<WindowsGraphicsCapture> windowsGraphicsCapture_;
     bool isPrintWindowFailed_ = false;
 
-    UnityTextureReference unityTexture_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedTexture_;
-    HANDLE sharedHandle_ = nullptr;
-    std::mutex sharedTextureMutex_;
-    CaptureMode sharedCaptureMode_ = CaptureMode::None;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> unityTexture_;
+    std::shared_ptr<Mailbox> mailbox_;
+    UINT boundWidth_ = 0, boundHeight_ = 0;
     mutable std::mutex renderedTextureMutex_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> renderedTexture_;
     CaptureMode renderedCaptureMode_ = CaptureMode::None;
     UINT renderedWidth_ = 0, renderedHeight_ = 0;
-    uint64_t sharedVersion_ = 0, renderedVersion_ = 0, mipmapGenerationCount_ = 0;
+    uint64_t renderedVersion_ = 0, mipmapGenerationCount_ = 0;
     std::atomic<uint64_t> uploadedCount_ = 0, publicationCount_ = 0;
-    int64_t sharedSourceTime_ = 0;
     std::atomic<int64_t> publishedSourceTime_ = 0;
     std::atomic<int32_t> publishedBackend_ = -1;
     bool mipSrgb_ = false;

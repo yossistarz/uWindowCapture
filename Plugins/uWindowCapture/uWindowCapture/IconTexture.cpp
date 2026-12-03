@@ -402,12 +402,13 @@ bool IconTexture::UploadOnce()
 }
 
 
-bool IconTexture::Render()
+bool IconTexture::Render(bool* retry)
 {
     const auto unityTexture = unityTexture_.Acquire();
     if (!unityTexture) return false;
 
-    std::lock_guard<std::mutex> lock(sharedTextureMutex_);
+    std::unique_lock<std::mutex> lock(sharedTextureMutex_, std::try_to_lock);
+    if (!lock) { if (retry) *retry = true; return false; }
     if (!sharedTexture_ || !sharedHandle_) return false;
     D3D11_TEXTURE2D_DESC targetDesc, sharedDesc;
     unityTexture->GetDesc(&targetDesc);
@@ -432,9 +433,9 @@ bool IconTexture::Render()
 }
 
 
-bool IconTexture::RenderOnce()
+bool IconTexture::RenderOnce(bool* retry)
 {
     if (hasRendered_) return true;
 
-    return Render();
+    return Render(retry);
 }

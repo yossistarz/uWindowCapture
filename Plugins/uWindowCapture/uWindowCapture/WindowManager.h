@@ -48,6 +48,7 @@ private:
     void UpdateWindowHandleList();
     void UpdateWindows();
     void RenderWindows();
+    void PublishRenderList();
 
     std::unique_ptr<CaptureManager> captureManager_;
     std::unique_ptr<UploadManager> uploadManager_;
@@ -58,6 +59,8 @@ private:
     int lastWindowId_ = 0;
     std::weak_ptr<Window> cursorWindow_;
     mutable std::mutex windowsListMutex_;
+    std::mutex renderListGate_;
+    std::vector<std::shared_ptr<Window>> renderList_;
 
     ThreadLoop windowHandleListThreadLoop_ = { L"uWindowCapture - Window Handle List Thread" };
 

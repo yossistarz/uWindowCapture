@@ -41,6 +41,10 @@ void WindowManager::Initialize()
 void WindowManager::Finalize()
 {
     StopWindowHandleListThread();
+    {
+        std::lock_guard<std::mutex> gate(renderListGate_);
+        renderList_.clear();
+    }
     cursor_.reset();
     captureManager_.reset();
     uploadManager_.reset();
@@ -256,6 +260,7 @@ std::shared_ptr<Window> WindowManager::FindOrAddWindow(const Window::Data1 &data
 void WindowManager::UpdateWindows()
 {
     UWC_SCOPE_TIMER(UpdateWindows);
+    bool membershipChanged = false;
 
     {
         std::scoped_lock lock(windowsListMutex_);
@@ -312,6 +317,7 @@ void WindowManager::UpdateWindows()
 
                     window->InitTexture();
                     window->UpdateTitle();
+                    membershipChanged = true;
 
                     MessageManager::Get().Add({ MessageType::WindowAdded, window->GetId(), window->GetWindowHandle() });
                 }
@@ -342,6 +348,7 @@ void WindowManager::UpdateWindows()
             {
                 MessageManager::Get().Add({ MessageType::WindowRemoved, id, window->GetWindowHandle() });
                 windows_.erase(it++);
+                membershipChanged = true;
             }
             else
             {
@@ -349,8 +356,21 @@ void WindowManager::UpdateWindows()
             }
         }
     }
+    if (membershipChanged) PublishRenderList();
 }
 
+void WindowManager::PublishRenderList()
+{
+    std::vector<std::shared_ptr<Window>> next;
+    {
+        std::lock_guard<std::mutex> registry(windowsListMutex_);
+        next.reserve(windows_.size());
+        for (const auto& pair : windows_) next.push_back(pair.second);
+    }
+    // Retire old references on the inventory thread and outside both gates.
+    std::lock_guard<std::mutex> gate(renderListGate_);
+    next.swap(renderList_);
+}
 
 void WindowManager::UpdateWindowHandleList()
 {
@@ -437,10 +457,7 @@ void WindowManager::UpdateWindowHandleList()
 
 void WindowManager::RenderWindows()
 {
-    std::scoped_lock lock(windowsListMutex_);
-
-    for (auto&& pair : windows_)
-    {
-        pair.second->Render();
-    }
+    std::unique_lock<std::mutex> gate(renderListGate_, std::try_to_lock);
+    if (!gate) return; // No per-window pending flags have been consumed.
+    for (const auto& window : renderList_) window->Render();
 }

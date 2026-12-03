@@ -176,15 +176,57 @@ struct CaptureThroughputTests
         std::vector<double> sourceAges;
         int64_t lastSourceTime = 0;
         unsigned uniqueSourceFrames = 0;
+        ComPtr<ID3D11Texture2D> pixel;
+        unsigned pixelSamples = 0, lastPixel = 0, advances = 0, backwards = 0, invalid = 0, repeatedPublications = 0;
+        double lastAdvance = 0, longestHold = 0;
+        std::vector<double> pixelGaps;
     };
 
+    static void CheckPixel(Sample& s, unsigned painted, double time, bool published)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        s.target->GetDesc(&desc);
+        if (!s.pixel)
+        {
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = d.Height = d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+            d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            winrt::check_hresult(device->CreateTexture2D(&d, nullptr, &s.pixel));
+        }
+        ComPtr<ID3D11DeviceContext> context;
+        device->GetImmediateContext(&context);
+        const UINT x = desc.Width / 2, y = desc.Height / 2;
+        D3D11_BOX src{x,y,0,x+1,y+1,1};
+        context->CopySubresourceRegion(s.pixel.Get(),0,0,0,0,s.target.Get(),0,&src);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        winrt::check_hresult(context->Map(s.pixel.Get(),0,D3D11_MAP_READ,0,&mapped));
+        const auto* bgra = static_cast<const BYTE*>(mapped.pData);
+        const unsigned id = bgra[2] | (bgra[1] << 8) | (bgra[0] << 16);
+        context->Unmap(s.pixel.Get(),0);
+        if (id == 0 || id > painted) ++s.invalid;
+        if (s.pixelSamples++)
+        {
+            const double hold = (time - s.lastAdvance) * 1000;
+            s.longestHold = (std::max)(s.longestHold, hold);
+            if (id < s.lastPixel) ++s.backwards;
+            if (id == s.lastPixel)
+            {
+                if (published) ++s.repeatedPublications;
+                return;
+            }
+            s.pixelGaps.push_back(hold); ++s.advances;
+        }
+        s.lastPixel = id; s.lastAdvance = time;
+    }
+
     static int Run(int count, int width, int height, int seconds, int animatedCount, int adapterIndex, bool desktop,
-        int monitorIndex, bool mipmaps, CaptureMode mode, int initialWgcFailures)
+        int monitorIndex,         bool mipmaps, CaptureMode mode, int initialWgcFailures, bool verifyPixels)
     {
         if (count < 1 || count > 16 || width < 64 || height < 64 || seconds < 3 || seconds > 120 ||
             animatedCount < 1 || animatedCount > count)
             throw std::invalid_argument("Expected 1..16 windows, dimensions >=64, duration 3..120 seconds.");
         if (desktop && count != 1) throw std::invalid_argument("Desktop capture requires one source fixture.");
+        if (verifyPixels && desktop) throw std::invalid_argument("Pixel stamps are only defined for owned fixture windows.");
         if (initialWgcFailures < 0 || initialWgcFailures > 3 ||
             (initialWgcFailures > 0 && (!desktop || mode != CaptureMode::Auto)))
             throw std::invalid_argument("Recovery injection requires one Auto desktop and 1..3 initial WGC failures.");
@@ -335,6 +377,7 @@ struct CaptureThroughputTests
                 i, desktop, desc.Width, desc.Height, width, height, mipmaps, data.hMonitor);
             sample.bins.resize(seconds);
         }
+        manager.PublishRenderList();
         manager.cursor_ = std::make_unique<Cursor>();
         manager.captureManager_ = std::make_unique<CaptureManager>();
         auto timer = FrameTimer(8);
@@ -391,6 +434,8 @@ struct CaptureThroughputTests
                 auto& texture = *sample.window->windowTexture_;
                 std::lock_guard<std::mutex> lock(texture.renderedTextureMutex_);
                 auto version = texture.renderedVersion_;
+                if (measuring && verifyPixels)
+                    CheckPixel(sample, fixtures[&sample - samples.data()]->frames.load(), time, version != sample.version);
                 if (version == sample.version) continue;
                 sample.version = version;
                 if (!measuring) continue;
@@ -431,6 +476,17 @@ struct CaptureThroughputTests
         for (int i = 0; i < count; ++i)
         {
             auto& sample = samples[i];
+            if (verifyPixels)
+            {
+                const double target = i == 0 ? 30.0 : 15.0;
+                const double uniqueFps = sample.advances / elapsed;
+                printf("CAPTURE_PIXELS index=%d animated=%d samples=%u distinct_changes=%u unique_fps=%.2f repeat_publications=%u backwards=%u invalid=%u change_p95_ms=%.2f longest_hold_ms=%.2f\n",
+                    i, i < animatedCount, sample.pixelSamples, sample.advances, uniqueFps, sample.repeatedPublications,
+                    sample.backwards, sample.invalid, Percentile(sample.pixelGaps, 95), sample.longestHold);
+                passed = passed && sample.pixelSamples > 0 && !sample.invalid && !sample.backwards;
+                if (i < animatedCount)
+                    passed = passed && uniqueFps >= target * .9 && sample.longestHold <= 3000 / target;
+            }
             if (sample.gaps.empty())
             {
                 if (i < animatedCount) throw std::runtime_error("Changing source did not publish capture frames.");
@@ -455,10 +511,9 @@ struct CaptureThroughputTests
                 (statistics.uploads - starts[i].uploads) / elapsed,
                 (statistics.publications - starts[i].publications) / elapsed, sample.uniqueSourceFrames / elapsed,
                 Percentile(sample.sourceAges, 50), Percentile(sample.sourceAges, 95));
-            std::lock_guard<std::mutex> shared(sample.window->windowTexture_->sharedTextureMutex_);
             printf("CAPTURE_STAGE index=%d arrived_total=%llu drained_total=%llu empty_reads=%llu uploaded_total=%llu rendered_version=%llu\n",
                 i, wgc->arrivedFrames_.load(), wgc->drainedFrames_.load(), wgc->emptyReads_.load(),
-                sample.window->windowTexture_->sharedVersion_, sample.version);
+                statistics.uploads, sample.version);
             if (i < animatedCount)
                 passed = passed && sourceFps >= 35 && fps >= target * .97 && minimum >= target * .8 && sample.gaps.back() <= 200;
         }
@@ -485,7 +540,7 @@ int main(int argc, char** argv)
             argc > 6 ? std::stoi(argv[6]) : 0, argc > 7 && std::stoi(argv[7]) != 0,
             argc > 8 ? std::stoi(argv[8]) : -1, argc <= 9 || std::stoi(argv[9]) != 0,
             argc > 10 ? static_cast<CaptureMode>(std::stoi(argv[10])) : CaptureMode::Auto,
-            argc > 11 ? std::stoi(argv[11]) : 0);
+            argc > 11 ? std::stoi(argv[11]) : 0, argc > 12 && std::stoi(argv[12]) != 0);
     }
     catch (const winrt::hresult_error& error)
     {

@@ -63,7 +63,8 @@ WindowTexture::~WindowTexture()
 
 void WindowTexture::SetUnityTexturePtr(ID3D11Texture2D* ptr, UINT width, UINT height, bool mipSrgb)
 {
-    ComPtr<ID3D11Texture2D> retired;
+    ComPtr<ID3D11Texture2D> retired, binding = ptr;
+    std::shared_ptr<Mailbox> retiredMailbox;
     {
         std::lock_guard<std::mutex> lock(renderedTextureMutex_);
         if (!ptr || width == 0 || height == 0 || width != renderedWidth_ || height != renderedHeight_)
@@ -73,7 +74,13 @@ void WindowTexture::SetUnityTexturePtr(ID3D11Texture2D* ptr, UINT width, UINT he
             renderedWidth_ = renderedHeight_ = 0;
             renderedVersion_ = 0;
         }
-        unityTexture_.Set(ptr);
+        if (!ptr || !mailbox_ || !width || !height || width != boundWidth_ || height != boundHeight_)
+        {
+            retiredMailbox = std::move(mailbox_);
+            if (ptr) mailbox_ = std::make_shared<Mailbox>();
+        }
+        boundWidth_ = width; boundHeight_ = height;
+        unityTexture_.Swap(binding);
         mipSrgb_ = mipSrgb;
         mipView_.Reset();
     }
@@ -82,6 +89,7 @@ void WindowTexture::SetUnityTexturePtr(ID3D11Texture2D* ptr, UINT width, UINT he
 
 ID3D11Texture2D* WindowTexture::GetUnityTexturePtr() const
 {
+    std::lock_guard<std::mutex> lock(renderedTextureMutex_);
     return unityTexture_.Get();
 }
 
@@ -522,26 +530,16 @@ bool WindowTexture::CaptureByWindowsGraphicsCapture()
 }
 
 
-bool WindowTexture::Upload()
+bool WindowTexture::Upload(bool* retry)
 {
-    if (!RecreateSharedTextureIfNeeded()) return false;
-
-    if ((capturedMode_ == CaptureMode::Auto ? GetCaptureModeInternal() : capturedMode_.load()) == CaptureMode::WindowsGraphicsCapture)
+    if (retry) *retry = false;
+    ComPtr<ID3D11Texture2D> unityTexture;
+    std::shared_ptr<Mailbox> box;
     {
-        return UploadByWindowsGraphicsCapture();
+        std::lock_guard<std::mutex> binding(renderedTextureMutex_);
+        unityTexture = unityTexture_;
+        box = mailbox_;
     }
-    else
-    {
-        return UploadByWin32API();
-    }
-}
-
-
-bool WindowTexture::RecreateSharedTextureIfNeeded()
-{
-    UWC_SCOPE_TIMER(RecreateSharedTextureIfNeeded)
-
-    const auto unityTexture = unityTexture_.Acquire();
     if (!unityTexture)
     {
         MessageManager::Get().Add({ MessageType::TextureNullError, window_->GetId(), nullptr });
@@ -563,61 +561,93 @@ bool WindowTexture::RecreateSharedTextureIfNeeded()
         }
     }
 
-    if ((capturedMode_ == CaptureMode::Auto ? GetCaptureModeInternal() : capturedMode_.load()) != CaptureMode::WindowsGraphicsCapture)
+    const auto mode = capturedMode_ == CaptureMode::Auto ? GetCaptureModeInternal() : capturedMode_.load();
+    // One writer. Preserve the newest offered slot while preparing the next frame.
+    // Claim a slot BEFORE draining WGC so a busy pool cannot lose a static final image.
+    auto order = box->Ordered();
+    const auto newest = order.front().second;
+    for (auto it = order.rbegin(); it != order.rend(); ++it)
     {
-        if (offsetX_ + textureWidth_ > bufferWidth_ || offsetY_ + textureHeight_ > bufferHeight_)
+        auto& slot = *it->first;
+        if (newest && it->second == newest) continue;
+        std::unique_lock<std::mutex> lease(slot.gate, std::try_to_lock);
+        if (!lease) continue;
+        if (!slot.Prepare(unityTexture.Get())) return false;
+        const HRESULT hr = slot.writeKey->AcquireSync(0, 0);
+        if (hr == WAIT_TIMEOUT) continue;
+        if (hr != S_OK)
         {
-            Debug::Error(__FUNCTION__, " => Offsets are invalid.");
+            slot.broken = true; slot.version = 0;
+            Debug::Error(__FUNCTION__, " => Cannot acquire shared upload slot: ", hr);
             return false;
         }
-    }
-
-    bool shouldUpdateTexture = true;
-
-    std::lock_guard<std::mutex> lock(sharedTextureMutex_);
-
-    if (sharedTexture_)
-    {
-        D3D11_TEXTURE2D_DESC desc;
-        sharedTexture_->GetDesc(&desc);
-        if (desc.Width == GetWidth() && desc.Height == GetHeight())
+        bool copied = false;
+        try
         {
-            shouldUpdateTexture = false;
+#ifdef UWC_NATIVE_TESTS
+            if (afterWriteClaimForTest_) afterWriteClaimForTest_();
+#endif
+            copied = mode == CaptureMode::WindowsGraphicsCapture ?
+                UploadByWindowsGraphicsCapture(slot) : UploadByWin32API(slot, mode);
         }
+        catch (const winrt::hresult_error& error)
+        {
+            // A WGC frame/pool may disappear during acquisition or resize.
+            slot.version = 0;
+            Debug::Error(__FUNCTION__, " => Capture frame unavailable: ", static_cast<HRESULT>(error.code()));
+        }
+        catch (...)
+        {
+            slot.version = 0;
+            if (slot.writeKey->ReleaseSync(0) != S_OK) slot.broken = true;
+            throw;
+        }
+        if (slot.writeKey->ReleaseSync(0) != S_OK)
+        {
+            slot.broken = true; slot.version = 0;
+            Debug::Error(__FUNCTION__, " => Cannot release shared upload slot.");
+            return false;
+        }
+        if (copied) slot.version.store(++uploadedCount_, std::memory_order_release);
+        return copied;
     }
+    if (retry) *retry = true;
+    return false;
+}
 
+bool WindowTexture::Slot::Prepare(ID3D11Texture2D* target)
+{
+    if (writer && !broken) return true;
     const auto& uploader = WindowManager::GetUploadManager();
     if (!uploader) return false;
-
-    if (shouldUpdateTexture)
+    auto w = uploader->CreateCompatibleSharedTexture(target, true);
+    ComPtr<ID3D11Texture2D> r;
+    ComPtr<IDXGIResource> resource;
+    ComPtr<IDXGIKeyedMutex> wk, rk;
+    HANDLE handle = nullptr;
+    if (!w || FAILED(w.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)) ||
+        FAILED(GetUnityDevice()->OpenSharedResource(handle, IID_PPV_ARGS(&r))) ||
+        FAILED(w.As(&wk)) || FAILED(r.As(&rk)))
     {
-        sharedTexture_ = uploader->CreateCompatibleSharedTexture(unityTexture);
-
-        if (!sharedTexture_)
-        {
-            Debug::Error(__FUNCTION__, " => Shared texture is null.");
-            return false;
-        }
-
-        ComPtr<IDXGIResource> dxgiResource;
-        sharedTexture_.As(&dxgiResource);
-        if (!dxgiResource || FAILED(dxgiResource->GetSharedHandle(&sharedHandle_)))
-        {
-            Debug::Error(__FUNCTION__, " => GetSharedHandle() failed.");
-            sharedTexture_.Reset();
-            return false;
-        }
+        Debug::Error(__FUNCTION__, " => Cannot create/open keyed shared capture slot.");
+        return false;
     }
-
+    writer = std::move(w); reader = std::move(r);
+    writeKey = std::move(wk); readKey = std::move(rk);
+    broken = false;
     return true;
 }
 
-
-bool WindowTexture::UploadByWin32API()
+bool WindowTexture::UploadByWin32API(Slot& slot, CaptureMode mode)
 {
     UWC_SCOPE_TIMER(UploadByWin32API)
 
     std::lock_guard<std::mutex> lock(bufferMutex_);
+    if (offsetX_ + textureWidth_ > bufferWidth_ || offsetY_ + textureHeight_ > bufferHeight_ || buffer_.Empty())
+    {
+        Debug::Error(__FUNCTION__, " => Invalid capture buffer bounds.");
+        return false;
+    }
 
     const auto& uploader = WindowManager::GetUploadManager();
     if (!uploader) return false;
@@ -627,22 +657,19 @@ bool WindowTexture::UploadByWin32API()
     const auto* start = buffer_.Get(startIndex);
 
     {
-        std::lock_guard<std::mutex> lock(sharedTextureMutex_);
         ComPtr<ID3D11DeviceContext> context;
         uploader->GetDevice()->GetImmediateContext(&context);
-        context->UpdateSubresource(sharedTexture_.Get(), 0, nullptr, start, rawPitch, 0);
+        context->UpdateSubresource(slot.writer.Get(), 0, nullptr, start, rawPitch, 0);
         context->Flush();
-        sharedCaptureMode_ = capturedMode_ == CaptureMode::Auto ? GetCaptureModeInternal() : capturedMode_.load();
-        sharedSourceTime_ = 0;
-        ++sharedVersion_;
-        ++uploadedCount_;
+        slot.backend = mode;
+        slot.sourceTime = 0;
     }
 
     return true;
 }
 
 
-bool WindowTexture::UploadByWindowsGraphicsCapture()
+bool WindowTexture::UploadByWindowsGraphicsCapture(Slot& slot)
 {
     UWC_SCOPE_TIMER(UploadByWindowsGraphicsCapture)
 
@@ -658,15 +685,20 @@ bool WindowTexture::UploadByWindowsGraphicsCapture()
 
     try
     {
-        std::lock_guard<std::mutex> lock(sharedTextureMutex_);
+        D3D11_TEXTURE2D_DESC src{}, dst{};
+        result.pTexture->GetDesc(&src); slot.writer->GetDesc(&dst);
+        if (src.Width != dst.Width || src.Height != dst.Height)
+        {
+            result.Close();
+            if (result.hasSizeChanged) wgc->ChangePoolSize(result.width, result.height);
+            return false;
+        }
         ComPtr<ID3D11DeviceContext> context;
         uploader->GetDevice()->GetImmediateContext(&context);
-        context->CopyResource(sharedTexture_.Get(), result.pTexture);
+        context->CopyResource(slot.writer.Get(), result.pTexture);
         context->Flush();
-        sharedCaptureMode_ = CaptureMode::WindowsGraphicsCapture;
-        sharedSourceTime_ = result.sourceTime;
-        ++sharedVersion_;
-        ++uploadedCount_;
+        slot.backend = CaptureMode::WindowsGraphicsCapture;
+        slot.sourceTime = result.sourceTime;
     }
     catch (...)
     {
@@ -686,36 +718,40 @@ bool WindowTexture::UploadByWindowsGraphicsCapture()
 }
 
 
-bool WindowTexture::Render()
+bool WindowTexture::Render(bool* retry)
 {
-    const auto unityTexture = unityTexture_.Acquire();
+    if (retry) *retry = false;
+    auto defer = [&] { if (retry) *retry = true; };
+    ComPtr<ID3D11Texture2D> unityTexture;
+    std::shared_ptr<Mailbox> box;
+    {
+        std::unique_lock<std::mutex> binding(renderedTextureMutex_, std::try_to_lock);
+        if (!binding) { defer(); return false; }
+        unityTexture = unityTexture_; box = mailbox_;
+    }
     if (!unityTexture) return false;
     ComPtr<ID3D11Texture2D> retired;
 
     UWC_SCOPE_TIMER(Render)
 
-    std::lock_guard<std::mutex> lock(sharedTextureMutex_);
-    if (!sharedTexture_ || !sharedHandle_) return false;
-    D3D11_TEXTURE2D_DESC targetDesc, sharedDesc;
+    D3D11_TEXTURE2D_DESC targetDesc;
     unityTexture->GetDesc(&targetDesc);
-    sharedTexture_->GetDesc(&sharedDesc);
-    if (targetDesc.Width != sharedDesc.Width || targetDesc.Height != sharedDesc.Height) return false;
-
-    ComPtr<ID3D11DeviceContext> context;
-    GetUnityDevice()->GetImmediateContext(&context);
-
-    ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(GetUnityDevice()->OpenSharedResource(sharedHandle_, __uuidof(ID3D11Texture2D), &texture)))
+    for (const auto& entry : box->Ordered())
     {
-        Debug::Error(__FUNCTION__, " => OpenSharedResource() failed.");
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> ready(renderedTextureMutex_);
-        if (unityTexture_.Get() != unityTexture.Get()) return false;
+        if (!entry.second) break;
+        auto& slot = *entry.first;
+        std::unique_lock<std::mutex> lease(slot.gate, std::try_to_lock);
+        if (!lease || slot.version.load() != entry.second) { defer(); continue; }
+        std::unique_lock<std::mutex> ready(renderedTextureMutex_, std::try_to_lock);
+        if (!ready) { defer(); return false; }
+        if (unityTexture_ != unityTexture || box != mailbox_) { defer(); return false; }
         const bool mipmapped = targetDesc.MipLevels > 1;
-        if (renderedTexture_ == unityTexture && renderedVersion_ == sharedVersion_) return false;
+        if (renderedTexture_ == unityTexture && renderedVersion_ >= entry.second) break;
+        D3D11_TEXTURE2D_DESC src;
+        slot.reader->GetDesc(&src);
+        if (src.Width != targetDesc.Width || src.Height != targetDesc.Height) continue;
+        ComPtr<ID3D11DeviceContext> context;
+        GetUnityDevice()->GetImmediateContext(&context);
         if (mipmapped)
         {
             const UINT required = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -748,23 +784,44 @@ bool WindowTexture::Render()
                     return false;
                 }
             }
-            context->CopySubresourceRegion(unityTexture.Get(), 0, 0, 0, 0, texture.Get(), 0, nullptr);
+        }
+        // ReleaseSync orders cross-device GPU use. AcquireSync(0,0) never
+        // waits for a busy texture; WAIT_TIMEOUT is *not* an HRESULT failure.
+        const HRESULT hr = slot.readKey->AcquireSync(0, 0);
+        if (hr == WAIT_TIMEOUT) { defer(); continue; }
+        if (hr != S_OK)
+        {
+            slot.broken = true; slot.version = 0;
+            Debug::Error(__FUNCTION__, " => Cannot acquire shared render slot: ", hr);
+            continue;
+        }
+        if (mipmapped)
+            context->CopySubresourceRegion(unityTexture.Get(), 0, 0, 0, 0, slot.reader.Get(), 0, nullptr);
+        else context->CopyResource(unityTexture.Get(), slot.reader.Get());
+        if (slot.readKey->ReleaseSync(0) != S_OK)
+        {
+            slot.broken = true; slot.version = 0;
+            Debug::Error(__FUNCTION__, " => Cannot release shared render slot.");
+            return false;
+        }
+        if (mipmapped)
+        {
             context->GenerateMips(mipView_.Get());
             ++mipmapGenerationCount_;
         }
-        else context->CopyResource(unityTexture.Get(), texture.Get());
         retired = std::move(renderedTexture_);
         renderedTexture_ = unityTexture;
-        renderedCaptureMode_ = sharedCaptureMode_;
+        renderedCaptureMode_ = slot.backend;
         renderedWidth_ = targetDesc.Width; renderedHeight_ = targetDesc.Height;
-        renderedVersion_ = sharedVersion_;
-        publishedSourceTime_ = sharedSourceTime_;
+        renderedVersion_ = entry.second;
+        publishedSourceTime_ = slot.sourceTime;
         publishedBackend_ = static_cast<int32_t>(renderedCaptureMode_);
         ++publicationCount_;
+        ready.unlock(); lease.unlock();
+        MessageManager::Get().Add({ MessageType::WindowCaptured, window_->GetId(), window_->GetWindowHandle() });
+        return true;
     }
-    MessageManager::Get().Add({ MessageType::WindowCaptured, window_->GetId(), window_->GetWindowHandle() });
-
-    return true;
+    return false;
 }
 
 

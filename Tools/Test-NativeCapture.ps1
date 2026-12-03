@@ -1,7 +1,7 @@
 param([int]$Windows = 8, [int]$Width = 1280, [int]$Height = 720, [int]$Seconds = 8, [int]$AnimatedWindows = $Windows,
     [int]$AdapterIndex = 0, [switch]$Desktop, [int]$MonitorIndex = -1, [switch]$DisableMips,
     [ValidateSet('Auto','WindowsGraphicsCapture','BitBlt')][string]$CaptureMode = 'Auto',
-    [ValidateRange(0,3)][int]$InitialWgcFailures = 0)
+    [ValidateRange(0,3)][int]$InitialWgcFailures = 0, [switch]$VerifyPixels)
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $repository 'Plugins\uWindowCapture\uWindowCapture'
@@ -21,5 +21,5 @@ $build = 'call "' + $vcvars + '" >nul && cd /d "' + $output +
 & $env:ComSpec /c $build
 if ($LASTEXITCODE -ne 0) { throw 'Native capture throughput build failed.' }
 $mode = @{ Auto = 3; WindowsGraphicsCapture = 2; BitBlt = 1 }[$CaptureMode]
-& (Join-Path $output 'NativeCaptureTests.exe') $Windows $Width $Height $Seconds $AnimatedWindows $AdapterIndex ([int]$Desktop.IsPresent) $MonitorIndex ([int](!$DisableMips.IsPresent)) $mode $InitialWgcFailures
+& (Join-Path $output 'NativeCaptureTests.exe') $Windows $Width $Height $Seconds $AnimatedWindows $AdapterIndex ([int]$Desktop.IsPresent) $MonitorIndex ([int](!$DisableMips.IsPresent)) $mode $InitialWgcFailures ([int]$VerifyPixels.IsPresent)
 if ($LASTEXITCODE -ne 0) { throw 'Native capture throughput target failed.' }

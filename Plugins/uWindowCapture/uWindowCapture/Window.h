@@ -19,6 +19,7 @@ friend class WindowManager;
 friend class CaptureManager;
 #ifdef UWC_NATIVE_TESTS
 friend struct CaptureThroughputTests;
+friend struct CursorRegressionTests;
 #endif
 public:
     struct Data1
@@ -92,6 +93,8 @@ public:
     CaptureMode GetCaptureMode() const;
     CaptureMode GetRenderedCaptureMode(ID3D11Texture2D* target) const;
     WindowCaptureStatistics GetCaptureStatistics() const;
+    uint64_t GetRenderDeferrals() const { return renderDeferrals_.load(); }
+    uint64_t GetUploadDeferrals() const { return uploadDeferrals_.load(); }
     WgcCaptureStatus GetWgcStatus() const;
 
     void SetCursorDraw(bool draw);
@@ -148,6 +151,7 @@ private:
     std::atomic<int> pendingCapturePriority_ = -1;
     std::atomic<uint64_t> captureRequestCount_ = 0, captureAttemptCount_ = 0, busyCaptureCount_ = 0;
     std::atomic<bool> hasNewWindowTextureUploaded_ = false;
+    std::atomic<uint64_t> renderDeferrals_{0}, uploadDeferrals_{0};
     std::atomic<bool> hasNewIconTextureUploaded_ = false;
     std::atomic<bool> isAlive_ = true;
 };

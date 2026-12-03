@@ -308,12 +308,13 @@ bool Cursor::Upload()
 
 bool Cursor::Render()
 {
-    if (!hasCaptured_) return false;
+    if (!hasUploaded_) return false;
 
     const auto unityTexture = unityTexture_.Acquire();
     if (!unityTexture) return false;
 
-    std::lock_guard<std::mutex> lock(sharedTextureMutex_);
+    std::unique_lock<std::mutex> lock(sharedTextureMutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!sharedTexture_ || !sharedHandle_) return false;
     D3D11_TEXTURE2D_DESC targetDesc, sharedDesc;
     unityTexture->GetDesc(&targetDesc);

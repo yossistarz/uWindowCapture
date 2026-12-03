@@ -174,7 +174,7 @@ struct CursorRegressionTests
         texture.SetCaptureMode(CaptureMode::BitBlt);
         texture.textureWidth_ = texture.textureHeight_ = 4;
         texture.bufferWidth_ = texture.bufferHeight_ = 4;
-        ReplaceDuringAccess(texture, [&] { texture.RecreateSharedTextureIfNeeded(); }, "window");
+        ReplaceDuringAccess(texture, [&] { texture.Upload(); }, "window");
 
         Cursor cursor;
         cursor.StopCapture();
@@ -188,8 +188,8 @@ struct CursorRegressionTests
         icon.buffer_.ExpandIfNeeded(4 * 4 * 4);
         ReplaceDuringAccess(icon, [&] { icon.Upload(); }, "icon");
 
-        RenderDuringReplacement(texture, "window render");
-        cursor.hasCaptured_ = true;
+        ReplaceDuringAccess(texture, [&] { Check(!texture.Render(), "cleared pending target cannot publish"); }, "window render");
+        cursor.hasUploaded_ = true;
         RenderDuringReplacement(cursor, "cursor render");
         RenderDuringReplacement(icon, "icon render");
     }
@@ -389,6 +389,68 @@ struct CursorRegressionTests
         Check(!capture.mipView_ && capture.GetRenderedCaptureMode(nullptr) == CaptureMode::None,
             "clearing capture releases the cached mip view and publication");
         printf("MIP_GPU_READBACK mode-switch, UNorm/sRGB, version reuse checked\n");
+
+        // Exercise the real Window pending flag as well as both D3D11 devices.
+        auto& stream = window.windowTexture_ = std::make_shared<WindowTexture>(&window);
+        stream->SetCaptureMode(CaptureMode::BitBlt);
+        stream->textureWidth_ = stream->textureHeight_ = stream->bufferWidth_ = stream->bufferHeight_ = 8;
+        stream->buffer_.ExpandIfNeeded(8 * 8 * 4);
+        window.SetWindowTexture(legacy.Get(), 8, 8);
+        auto write = [&](BYTE generation)
+        {
+            std::memset(stream->buffer_.Get(), generation, 8 * 8 * 4);
+            window.hasNewWindowTextureCaptured_ = true;
+            window.Upload();
+        };
+        auto see = [&] { window.Render(); return sampleMip(legacy.Get(), 0)[0]; };
+        auto awaitImage = [&](BYTE wanted)
+        {
+            auto limit = GetTickCount64() + 500;
+            do { if (see() == wanted) return true; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            while (GetTickCount64() < limit);
+            return false;
+        };
+        write(1); Check(awaitImage(1), "initial complete pixels are visible");
+        write(2);
+        std::promise<void> entered;
+        auto held = entered.get_future();
+        stream->afterWriteClaimForTest_ = [&]
+        {
+            entered.set_value();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        };
+        auto writer = std::async(std::launch::async, [&] { write(3); });
+        if (held.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+            throw std::runtime_error("upload did not enter the claimed slot");
+        const auto start = std::chrono::steady_clock::now();
+        unsigned draws = 0;
+        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(75))
+        {
+            Check(see() == 2, "previous complete B visible while C is being written");
+            ++draws;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        Check(draws >= 3, "render continued during a 100ms producer hold");
+        writer.get();
+        stream->afterWriteClaimForTest_ = {};
+        // Deliberately deny the final slot for one tick; no subsequent upload will kick Render.
+        auto* latest = stream->mailbox_->Ordered().front().first;
+        std::promise<void> locked, release;
+        auto unlock = release.get_future();
+        auto busy = std::async(std::launch::async, [&]
+        {
+            std::lock_guard<std::mutex> gate(latest->gate); locked.set_value(); unlock.wait();
+        });
+        locked.get_future().wait();
+        Check(see() == 2 && window.GetRenderDeferrals() != 0, "busy final slot keeps the old visible frame");
+        release.set_value(); busy.get();
+        Check(awaitImage(3), "final static C appears without another capture request");
+        const auto publications = stream->publicationCount_.load();
+        for (int i = 0; i < 10; ++i) Check(see() == 3, "static pixels remain stable");
+        Check(stream->publicationCount_ == publications, "holding static content is not a new publication");
+        for (BYTE v = 4; v <= 12; ++v) write(v);
+        Check(awaitImage(12) && stream->publicationCount_ == publications + 1, "burst offers newest pixels without replaying backlog");
+        printf("HANDOFF_HOLD writer_ms=100 pixel_verified_draws=%u final_static=3 burst_latest=12 deferrals=%llu\n", draws, window.GetRenderDeferrals());
     }
 
     static void LifetimeStressAndCost()
